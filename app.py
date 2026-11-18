@@ -727,27 +727,48 @@ def _fb_account_currency(act_id, token):
     return cur or "USD"
 
 
+# ── 按 campaign 名分端（2026-11-18）：同一 FB 账户可混投双端 ──
+#   campaign 名含 "ios" → iOS；含独立的 AN / Android 标记 → 安卓；否则沿用账户归属
+#   注意 "Pesoloan" 本身含字母 an，故 AN 必须被非字母字符隔开（-AN- / _AN_ / 开头结尾）
+_RE_FB_AN = re.compile(r"(?:^|[^a-z])(?:an|android)(?:[^a-z]|$)", re.I)
+
+
+def _fb_campaign_side(cname, acct_side):
+    name = cname or ""
+    if "ios" in name.lower():
+        return "ios"
+    if _RE_FB_AN.search(name):
+        return "android"
+    return acct_side
+
+
+def _fb_empty_bucket():
+    return {"total": 0.0, "campaign": {}, "adgroup": {}}
+
+
 def fb_unified_spend(period, act_ids=None, cache_tag="and"):
     """
-    并发拉取全部 FB 账户消耗，一次请求聚合三层数据。
-    返回 {"total": float, "campaign": {name: spend}, "adgroup": {camp: {adset: spend}}}
+    并发拉取全部 FB 账户（安卓+iOS）消耗，按 campaign 名分配到双端，一次请求聚合三层数据。
+    返回请求端的 {"total": float, "campaign": {name: spend}, "adgroup": {camp: {adset: spend}}}
     """
     import time as _t
     _fb_refresh_accounts()
-    ids = act_ids if act_ids is not None else FB_ACT_IDS
+    want = "ios" if (act_ids is FB_IOS_ACT_IDS or cache_tag == "ios") else "android"
     since, until = fb_date_range(period)
-    ck = f"{cache_tag}:{period}:{since}:{until}"
+    ck = f"all:{period}:{since}:{until}"
     now = _t.time()
     if ck in _fb_unified_cache["data"] and now - _fb_unified_cache["ts"].get(ck, 0) < _FB_CACHE_TTL:
-        return _fb_unified_cache["data"][ck]
+        return _fb_unified_cache["data"][ck][want]
 
     token = get_fb_token()
-    total = 0.0
-    campaign = {}
-    adgroup = {}
+    buckets = {"android": _fb_empty_bucket(), "ios": _fb_empty_bucket()}
+    acct_side = {}
+    for a in FB_ACT_IDS:
+        acct_side[a] = "android"
+    for a in FB_IOS_ACT_IDS:
+        acct_side[a] = "ios"
 
-    tasks = [(a, token, since, until) for a in ids]
-    # 并发：账户数不多，一次全开（上限 16 并发，避免触发 FB 限频）
+    tasks = [(a, token, since, until) for a in acct_side]
     with _TPE(max_workers=min(6, max(1, len(tasks)))) as ex:
         for act_id, rows, ok in ex.map(_fb_fetch_one_account, tasks):
             for row in rows:
@@ -760,18 +781,19 @@ def fb_unified_spend(period, act_ids=None, cache_tag="and"):
                 spend = _fx_to_usd(spend, row.get("account_currency"))  # 本币户折 USD
                 cname = row.get("campaign_name", "") or ""
                 aname = row.get("adset_name", "") or ""
-                total += spend
+                bk = buckets[_fb_campaign_side(cname, acct_side.get(act_id, "android"))]
+                bk["total"] += spend
                 if cname:
-                    campaign[cname] = round(campaign.get(cname, 0) + spend, 2)
+                    bk["campaign"][cname] = round(bk["campaign"].get(cname, 0) + spend, 2)
                     if aname:
-                        if cname not in adgroup:
-                            adgroup[cname] = {}
-                        adgroup[cname][aname] = round(adgroup[cname].get(aname, 0) + spend, 2)
+                        bk["adgroup"].setdefault(cname, {})
+                        bk["adgroup"][cname][aname] = round(bk["adgroup"][cname].get(aname, 0) + spend, 2)
 
-    result = {"total": round(total, 2), "campaign": campaign, "adgroup": adgroup}
-    _fb_unified_cache["data"][ck] = result
+    for bk in buckets.values():
+        bk["total"] = round(bk["total"], 2)
+    _fb_unified_cache["data"][ck] = buckets
     _fb_unified_cache["ts"][ck] = now
-    return result
+    return buckets[want]
 
 
 def fetch_fb_channel_spend(period):

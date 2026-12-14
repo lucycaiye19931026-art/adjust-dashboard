@@ -2640,6 +2640,10 @@ except Exception:
     pass
 
 
+from tt_readonly import register as register_tiktok_readonly
+register_tiktok_readonly(app, require_api_key=_require_api_key)
+
+
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
